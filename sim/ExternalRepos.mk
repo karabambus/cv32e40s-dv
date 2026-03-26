@@ -47,3 +47,8 @@ DPI_DASM_SPIKE_HASH   ?= 8faa928819fb551325e76b463fc0c978e22f5be3
 SVLIB_REPO       ?= https://bitbucket.org/verilab/svlib/src/master/svlib
 SVLIB_BRANCH     ?= master
 SVLIB_HASH       ?= c25509a7e54a880fe8f58f3daa2f891d6ecf6428
+
+# ACT4 (RISC-V Architectural Certification Tests)
+ACT4_REPO   ?= https://github.com/karabambus/riscv-arch-test
+ACT4_BRANCH ?= cv32e40s
+ACT4_HASH   ?= head

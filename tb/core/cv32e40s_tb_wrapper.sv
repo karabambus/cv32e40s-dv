@@ -27,6 +27,7 @@ module cv32e40s_tb_wrapper
     (input logic         clk_i,
      input logic         rst_ni,
 
+     input logic [31:0]  boot_addr_i,
      input logic         fetch_enable_i,
      output logic        tests_passed_o,
      output logic        tests_failed_o,
@@ -52,52 +53,65 @@ module cv32e40s_tb_wrapper
     // signals to debug unit
     logic                         debug_req;
 
-    // irq signals (not used)
-    logic [0:31]                  irq;
-    logic [0:4]                   irq_id_in;
-    logic                         irq_ack;
-    logic [0:4]                   irq_id_out;
-    logic                         irq_sec;
+    // irq signals
+    logic [31:0]                  irq;
 
-
-    // interrupts (only timer for now)
-    assign irq_sec     = '0;
-
-//    // core log reports parameter usage and illegal instructions to the logfile
-//    // MIKET: commenting out as the cv32e40s RTL wrapper does this as well.
-//    cv32e40s_core_log
-//     #(
-//          .PULP_XPULP            ( PULP_XPULP            ),
-//          .PULP_CLUSTER          ( PULP_CLUSTER          ),
-//          .FPU                   ( FPU                   ),
-//          .PULP_ZFINX            ( PULP_ZFINX            ))
-//    core_log_i(
-//          .clk_i              ( cv32e40s_core_i.id_stage_i.clk              ),
-//          .is_decoding_i      ( cv32e40s_core_i.id_stage_i.is_decoding_o    ),
-//          .illegal_insn_dec_i ( cv32e40s_core_i.id_stage_i.illegal_insn_dec ),
-//          .mhartid_i          ( cv32e40s_core_i.mhartid_i                   ),
-//          .pc_id_i            ( cv32e40s_core_i.pc_id                       )
-//      );
+    // unused outputs from core
+    logic                         instr_reqpar;
+    logic [12:0]                  instr_achk;
+    logic [1:0]                   instr_memtype;
+    logic [2:0]                   instr_prot;
+    logic                         instr_dbg;
+    logic                         data_reqpar;
+    logic [12:0]                  data_achk;
+    logic [1:0]                   data_memtype;
+    logic [2:0]                   data_prot;
+    logic                         data_dbg;
+    logic [63:0]                  mcycle;
+    logic                         fencei_flush_req;
+    logic                         alert_minor;
+    logic                         alert_major;
+    logic                         debug_havereset;
+    logic                         debug_running;
+    logic                         debug_halted;
+    logic                         debug_pc_valid;
+    logic [31:0]                  debug_pc;
+    logic                         core_sleep;
 
     // instantiate the core
     cv32e40s_core cv32e40s_core_i
         (
          .clk_i                  ( clk_i                 ),
          .rst_ni                 ( rst_ni                ),
-         
-         .scan_cg_en_i           ( '0                    ),
 
-         .boot_addr_i            ( BOOT_ADDR             ),
+         .scan_cg_en_i           ( 1'b0                  ),
+
+         .boot_addr_i            ( boot_addr_i           ),
+         .dm_exception_addr_i    ( 32'h0                 ),
          .dm_halt_addr_i         ( DM_HALTADDRESS        ),
          .mhartid_i              ( HART_ID               ),
          .mimpid_patch_i         ( IMP_PATCH_ID          ),
+         .mtvec_addr_i           ( 32'h0                 ),
 
+         // Instruction memory interface
          .instr_req_o            ( instr_req             ),
          .instr_gnt_i            ( instr_gnt             ),
          .instr_rvalid_i         ( instr_rvalid          ),
          .instr_addr_o           ( instr_addr            ),
          .instr_rdata_i          ( instr_rdata           ),
+         .instr_err_i            ( 1'b0                  ),
+         .instr_memtype_o        ( instr_memtype         ),
+         .instr_prot_o           ( instr_prot            ),
+         .instr_dbg_o            ( instr_dbg             ),
 
+         // Secure instruction interface (tie off)
+         .instr_reqpar_o         ( instr_reqpar          ),
+         .instr_gntpar_i         ( 1'b0                  ),
+         .instr_rvalidpar_i      ( 1'b0                  ),
+         .instr_achk_o           ( instr_achk            ),
+         .instr_rchk_i           ( 5'b0                  ),
+
+         // Data memory interface
          .data_req_o             ( data_req              ),
          .data_gnt_i             ( data_gnt              ),
          .data_rvalid_i          ( data_rvalid           ),
@@ -106,16 +120,52 @@ module cv32e40s_tb_wrapper
          .data_addr_o            ( data_addr             ),
          .data_wdata_o           ( data_wdata            ),
          .data_rdata_i           ( data_rdata            ),
+         .data_err_i             ( 1'b0                  ),
+         .data_memtype_o         ( data_memtype          ),
+         .data_prot_o            ( data_prot             ),
+         .data_dbg_o             ( data_dbg              ),
 
-         // Interrupts verified in UVM environment
-         .irq_i                  ( {32{1'b0}}            ),
-         .irq_ack_o              ( irq_ack               ),
-         .irq_id_o               ( irq_id_out            ),
+         // Secure data interface (tie off)
+         .data_reqpar_o          ( data_reqpar           ),
+         .data_gntpar_i          ( 1'b0                  ),
+         .data_rvalidpar_i       ( 1'b0                  ),
+         .data_achk_o            ( data_achk             ),
+         .data_rchk_i            ( 5'b0                  ),
 
+         // Cycle count
+         .mcycle_o               ( mcycle                ),
+
+         // Interrupts
+         .irq_i                  ( irq                   ),
+
+         // Event wakeup
+         .wu_wfe_i               ( 1'b0                  ),
+
+         // CLIC (disabled)
+         .clic_irq_i             ( 1'b0                  ),
+         .clic_irq_id_i          ( '0                    ),
+         .clic_irq_level_i       ( 8'b0                  ),
+         .clic_irq_priv_i        ( 2'b0                  ),
+         .clic_irq_shv_i         ( 1'b0                  ),
+
+         // Fence.i flush
+         .fencei_flush_req_o     ( fencei_flush_req      ),
+         .fencei_flush_ack_i     ( fencei_flush_req      ),  // auto-ack
+
+         // Security alerts (unused)
+         .alert_minor_o          ( alert_minor           ),
+         .alert_major_o          ( alert_major           ),
+
+         // Debug
          .debug_req_i            ( debug_req             ),
+         .debug_havereset_o      ( debug_havereset       ),
+         .debug_running_o        ( debug_running         ),
+         .debug_halted_o         ( debug_halted          ),
+         .debug_pc_valid_o       ( debug_pc_valid        ),
+         .debug_pc_o             ( debug_pc              ),
 
          .fetch_enable_i         ( fetch_enable_i        ),
-         .core_sleep_o           ( core_sleep_o          )
+         .core_sleep_o           ( core_sleep            )
        );
 
     // this handles read to RAM and memory mapped pseudo peripherals
@@ -144,8 +194,8 @@ module cv32e40s_tb_wrapper
          .data_rvalid_o  ( data_rvalid                               ),
          .data_gnt_o     ( data_gnt                                  ),
 
-         .irq_id_i       ( irq_id_out                                ),
-         .irq_ack_i      ( irq_ack                                   ),
+         .irq_id_i       ( 5'b0                                     ),
+         .irq_ack_i      ( 1'b0                                     ),
          .irq_o          ( irq                                       ),
 
          .debug_req_o    ( debug_req                                 ),
