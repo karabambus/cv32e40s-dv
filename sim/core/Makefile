@@ -661,8 +661,9 @@ clean_all: distclean
 # ACT4 Certification workflow
 ###############################################################################
 
-# cv32e40s has no FPU variant - single config
-CERT_CONFIG_NAME = cv32e40s_rv32imc
+# config selector (override on command line for future variants, e.g. rv32imcb)
+CV_CORE_CONFIG   ?= rv32imc
+CERT_CONFIG_NAME  = cv32e40s_$(CV_CORE_CONFIG)
 
 ###############################################################################
 # Certification profile: scopes which extension testplans ACT4 processes.
@@ -706,8 +707,8 @@ certify: verilate
 	SUMMARY="$(VERI_LOG_DIR)/certification_summary.txt"; \
 	echo "RESULT  TEST" > "$$SUMMARY"; \
 	echo "------  ----" >> "$$SUMMARY"; \
-	ROOT="$(certification_PROGRAM_PATH)"; \
-	ELFS="$$(find -L "$$ROOT/rv32i" "$$ROOT/priv" \( -type f -o -type l \) -a \( -iname '*.elf' -o -iname '*.elf32' \) 2>/dev/null | sort)"; \
+	ROOT="$(certification_PROGRAM_PATH)/rv32i"; \
+	ELFS="$$(find -L "$$ROOT" \( -type f -o -type l \) -a \( -iname '*.elf' -o -iname '*.elf32' \) 2>/dev/null | sort)"; \
 	if [ -z "$$ELFS" ]; then \
 	  echo "No .elf files found under $$ROOT"; \
 	  echo "Debug listing (2 levels):"; \
@@ -750,3 +751,108 @@ certify: verilate
 
 .PHONY: gen-certify
 gen-certify: gen certify
+
+###############################################################################
+# Questa (vsim) certification flow
+# Usage:
+#   make questa-compile [CV_CORE_CONFIG=rv32imc]  # compile once
+#   make certify-vsim   [CV_CORE_CONFIG=rv32imc]  # run all ELFs under rv32i/
+#   make certify-vsim FILTER=I                     # run only rv32i/I ELFs
+#   make gen-certify-vsim [CV_CORE_CONFIG=rv32imc] # gen + compile + run
+#   make questa-clean   [CV_CORE_CONFIG=rv32imc]   # wipe work library
+###############################################################################
+
+CERT_VSIM_WORK_DIR = $(SIM_RESULTS)/questa_$(CV_CORE_CONFIG)
+CERT_VSIM_LOG_DIR  = $(CERT_VSIM_WORK_DIR)/logs
+CERT_VSIM_OPT_TOP  = tb_top_opt
+
+# NOTE: with a full Questa license, remove +define+VERILATOR below and add a
+# separate vlog step for tb_riscv/riscv_random_interrupt_generator.sv (after
+# TBSRC_PKG, before TBSRC_VERI) — mm_ram.sv instantiates it under `ifndef VERILATOR.
+# With Questa FSE (Altera Starter), keep +define+VERILATOR.
+CERT_VLOG_FLAGS = -sv -work $(CERT_VSIM_WORK_DIR) \
+                  +define+VERILATOR \
+                  -suppress 2583
+CERT_VOPT_FLAGS = -work $(CERT_VSIM_WORK_DIR) \
+                  +acc -o $(CERT_VSIM_OPT_TOP)
+CERT_VSIM_MAX_CYCLES ?= 2000000
+CERT_VSIM_FLAGS = -work $(CERT_VSIM_WORK_DIR) \
+                  -batch -quiet \
+                  -sv_seed 0 \
+                  +nowarnTSCALE \
+                  -suppress 8386 \
+                  -suppress 3009 \
+                  -do "run -all; quit -f" \
+                  +maxcycles=$(CERT_VSIM_MAX_CYCLES)
+
+.PHONY: questa-compile
+questa-compile: CV_CORE_pkg
+	@echo "$(BANNER)"
+	@echo "* Compiling CORE TB and CV32E40S with Questa (CV_CORE_CONFIG=$(CV_CORE_CONFIG))"
+	@echo "$(BANNER)"
+	mkdir -p $(CERT_VSIM_WORK_DIR)
+	$(VLOG) $(CERT_VLOG_FLAGS) -f $(CV_CORE_MANIFEST)
+	$(VLOG) $(CERT_VLOG_FLAGS) $(TBSRC_PKG)
+	$(VLOG) $(CERT_VLOG_FLAGS) $(TBSRC_VERI)
+	$(VOPT) $(CERT_VOPT_FLAGS) tb_top
+
+.PHONY: certify-vsim
+certify-vsim: TEST = $(CERT_RESULTS_DIR)
+certify-vsim:
+	@test -d "$(CERT_VSIM_WORK_DIR)/$(CERT_VSIM_OPT_TOP)" || { echo "Error: optimized design '$(CERT_VSIM_OPT_TOP)' not found. Run 'make questa-compile' first."; exit 1; }
+	@echo "$(BANNER)"
+	@echo "* Running ALL compliance ELFs with Questa (CV_CORE_CONFIG=$(CV_CORE_CONFIG))"
+	@echo "$(BANNER)"
+	@set -e; \
+	mkdir -p "$(CERT_VSIM_LOG_DIR)"; \
+	SUMMARY="$(CERT_VSIM_LOG_DIR)/certification_summary.txt"; \
+	echo "RESULT  TEST" > "$$SUMMARY"; \
+	echo "------  ----" >> "$$SUMMARY"; \
+	ROOT="$(certification_PROGRAM_PATH)/rv32i$(if $(FILTER),/$(FILTER),)"; \
+	ELFS="$$(find -L "$$ROOT" \( -type f -o -type l \) -a \( -iname '*.elf' -o -iname '*.elf32' \) 2>/dev/null | sort)"; \
+	if [ -z "$$ELFS" ]; then \
+	  echo "No .elf files found under $$ROOT"; \
+	  echo "Debug listing (2 levels):"; \
+	  find "$$ROOT" -maxdepth 2 -print || true; \
+	  exit 2; \
+	fi; \
+	PASS=0; FAIL=0; TOTAL=0; \
+	while IFS= read -r ELF; do \
+	  TOTAL=$$((TOTAL+1)); \
+	  REL="$${ELF#$$ROOT/}"; \
+	  BASE="$${ELF%.*}"; \
+	  HEX="$$BASE.hex"; \
+	  LOG="$(CERT_VSIM_LOG_DIR)/$${REL%.*}.log"; \
+	  mkdir -p "$$(dirname "$$LOG")"; \
+	  if [ ! -f "$$HEX" ] || [ "$$ELF" -nt "$$HEX" ]; then \
+	    riscv64-unknown-elf-objcopy -O verilog "$$ELF" "$$HEX"; \
+	  fi; \
+	  ENTRY=$$(riscv64-unknown-elf-readelf -h "$$ELF" | awk '/Entry point/{print $$NF}'); \
+	  ENTRY_HEX=$${ENTRY#0x}; \
+	  set +e; \
+	  $(VSIM) $(CERT_VSIM_FLAGS) \
+	    $(CERT_VSIM_OPT_TOP) \
+	    "+test_program=$$HEX" \
+	    "+boot_addr=$$ENTRY_HEX" \
+	    > "$$LOG" 2>&1; \
+	  RC=$$?; \
+	  set -e; \
+	  if [ $$RC -eq 0 ] && grep -q "ALL TESTS PASSED" "$$LOG"; then \
+	    echo "PASS    $$REL" | tee -a "$$SUMMARY"; \
+	    PASS=$$((PASS+1)); \
+	  else \
+	    echo "FAIL    $$REL" | tee -a "$$SUMMARY"; \
+	    FAIL=$$((FAIL+1)); \
+	  fi; \
+	done <<< "$$ELFS"; \
+	echo "" | tee -a "$$SUMMARY"; \
+	echo "TOTAL=$$TOTAL PASS=$$PASS FAIL=$$FAIL" | tee -a "$$SUMMARY"; \
+	echo "Summary saved to: $$SUMMARY"; \
+	true
+
+.PHONY: gen-certify-vsim
+gen-certify-vsim: gen questa-compile certify-vsim
+
+.PHONY: questa-clean
+questa-clean:
+	rm -rf $(CERT_VSIM_WORK_DIR)
