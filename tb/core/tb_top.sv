@@ -71,14 +71,13 @@ module tb_top
     // doesn't do more than an infinite loop with some I/O
     initial begin: load_prog
         automatic string test_program;
-
         if($value$plusargs("test_program=%s", test_program)) begin
             if($test$plusargs("verbose"))
                 $display("[%s] @ t=%0t: loading test-program %0s", id, $time, test_program);
             $readmemh(test_program, cv32e40s_tb_wrapper_i.ram_i.dp_ram_i.mem);
         end else begin
             $display("[%s] @ t=%0t: No test_program specified... terminating.", id, $time);
-            end_of_sim();
+            $finish;
         end
     end
 
