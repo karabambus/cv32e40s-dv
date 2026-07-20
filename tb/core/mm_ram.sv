@@ -88,15 +88,14 @@ module mm_ram
     localparam int                        MMADDR_RNDNUM         = 32'h1500_1000;
     localparam int                        MMADDR_TICKS          = 32'h1500_1004;
     localparam int                        MMADDR_TICKS_PRINT    = 32'h1500_1008;
-    // Sail-protocol simple_interrupt_generator v1.0 (sail-riscv doc).
-    // base+0 = version (R: 0x00010000, W: ignored); base+4 = platform
-    // (R: 0, W: bit31=set/clr, bit3=MSI, bit11=MEI [bit1=SSI, bit9=SEI ignored on M-only]).
+    // Sail simple_interrupt_generator: version register is read-only;
+    // platform register reads 0, write bit31=1 sets / bit31=0 clears
+    // interrupt bits 3 (MSI) and 11 (MEI).
     localparam int                        MMADDR_SIG_VERSION  = 32'h1500_0020;
     localparam int                        MMADDR_SIG_PLATFORM = 32'h1500_0024;
     localparam logic [31:0]               SIG_VERSION_VAL     = 32'h0001_0000;
     localparam logic [31:0]               SIG_ALLOWED_MASK    = 32'h0000_0A0A; // bits 1,3,9,11
-    // CLINT-style machine timer at Sail's CLINT base 0x0200_0000 (matches
-    // sail_macros.h / sail.json). 64-bit mtime/mtimecmp; MTIP = mtime>=mtimecmp.
+    // CLINT machine timer: 64-bit mtime/mtimecmp; MTIP while mtime >= mtimecmp.
     localparam int                        MMADDR_MTIMECMP     = 32'h0200_4000;
     localparam int                        MMADDR_MTIMECMPH    = 32'h0200_4004;
     localparam int                        MMADDR_MTIME        = 32'h0200_BFF8;
@@ -193,10 +192,7 @@ module mm_ram
 
     //random or monitor interrupt request
     logic                          rnd_irq;
-`ifdef VERILATOR
-    assign rnd_irq = 1'b0;
-`endif
-    // Sail simple_interrupt_generator platform-register state
+    // interrupt generator platform register
     logic [IRQ_WIDTH-1:0]          sig_platform_q;
     logic                          sig_platform_we;
     logic [31:0]                   sig_platform_wdata;
@@ -443,12 +439,12 @@ module mm_ram
                     debugger_valid = '1;
 
                 end else if (data_addr_i == MMADDR_SIG_PLATFORM) begin
-                    // Sail simple_interrupt_generator platform write
+                    // set/clear interrupt bits
                     sig_platform_we    = '1;
                     sig_platform_wdata = data_wdata_i;
 
                 end else if (data_addr_i == MMADDR_SIG_VERSION) begin
-                    // version register is read-only; writes ignored per spec
+                    // version register is read-only; writes ignored
 
                 end else if (data_addr_i == MMADDR_MTIMECMP) begin
                     mtimecmp_we_lo = '1;
@@ -520,6 +516,10 @@ module mm_ram
                 end else if (data_addr_i == MMADDR_SIG_VERSION) begin
                     select_rdata_d = CLINT;
                     clint_rdata_d  = SIG_VERSION_VAL;
+                end else if (data_addr_i == MMADDR_SIG_PLATFORM) begin
+                    // platform register reads as zeros
+                    select_rdata_d = CLINT;
+                    clint_rdata_d  = '0;
                 end else
                     select_rdata_d = ERR;
 
@@ -603,27 +603,29 @@ module mm_ram
         end
     end
 
-    // MTIP (mip bit 7) is level-sensitive: asserted while mtime >= mtimecmp.
+    // MTIP (irq_o[7]) is level-sensitive: high while mtime >= mtimecmp.
     assign mtip     = (mtime_q >= mtimecmp_q);
     assign irq_o    = irq_q | sig_platform_q | {{24{1'b0}}, mtip, 7'b0} | (rnd_irq << RND_IRQ_ID);
 
-    // CLINT machine timer: free-running mtime; MTIP via mtime/mtimecmp compare.
-    // mtimecmp resets to all-ones so MTIP stays low until a test arms it.
+    // free-running mtime; mtimecmp resets to all-ones so MTIP starts low
     always_ff @(posedge clk_i, negedge rst_ni) begin: clint_timer
         if (~rst_ni) begin
             mtime_q    <= '0;
             mtimecmp_q <= '1;
         end else begin
-            mtime_q <= mtime_q + 64'd1;
-            if (mtime_we_lo)    mtime_q[31:0]     <= clint_wdata;
-            if (mtime_we_hi)    mtime_q[63:32]    <= clint_wdata;
+            // writes suppress the increment (no carry into the written half)
+            if (mtime_we_lo || mtime_we_hi) begin
+                if (mtime_we_lo) mtime_q[31:0]  <= clint_wdata;
+                if (mtime_we_hi) mtime_q[63:32] <= clint_wdata;
+            end else begin
+                mtime_q <= mtime_q + 64'd1;
+            end
             if (mtimecmp_we_lo) mtimecmp_q[31:0]  <= clint_wdata;
             if (mtimecmp_we_hi) mtimecmp_q[63:32] <= clint_wdata;
         end
     end
 
-    // Sail simple_interrupt_generator platform-register update.
-    // Reserved bits ignored; write 0 to stay compatible.
+    // platform register: bit31=1 sets, bit31=0 clears the masked bits
     always_ff @(posedge clk_i, negedge rst_ni) begin: sig_platform_reg
       if (!rst_ni) begin
         sig_platform_q <= '0;
@@ -970,6 +972,9 @@ module mm_ram
       .irq_pc_id_i       ( pc_core_id_i                                 ),
       .irq_pc_trig_i     ( rnd_stall_regs[13]                           )
     );
+`else
+    // random interrupt generator not available under Verilator
+    assign rnd_irq = 1'b0;
 `endif
 
 endmodule // ram
